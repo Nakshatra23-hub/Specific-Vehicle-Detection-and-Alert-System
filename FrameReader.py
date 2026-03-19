@@ -2,48 +2,67 @@ import cv2
 import numpy as np
 from PIL import Image
 from ultralytics import YOLO
-from GemOCR import extract_plate_text  # Gemini OCR function
+from GemOCR import extract_plate_text
+import streamlit as st
 
-# Load model once globally
-model = YOLO("models/bests.pt")
+
+@st.cache_resource
+def load_model():
+    """Load YOLO model once and cache it across all Streamlit reruns."""
+    return YOLO("model/license_plate_detector.pt")
+
 
 def detect_number_plates_from_image(image) -> list:
-    """
-    Detects number plates from a PIL or OpenCV image using YOLO and Gemini OCR.
+    try:
+        model = load_model()
 
-    Args:
-        image: Input image (OpenCV image or PIL Image).
+        # Convert PIL → OpenCV
+        if isinstance(image, Image.Image):
+            image = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
 
-    Returns:
-        List[str]: List of recognized number plate texts.
-    """
-    # Convert PIL to OpenCV if needed
-    if isinstance(image, Image.Image):
-        image = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+        results = model(image)
 
-    h, w = image.shape[:2]
+        number_plate_list = []
 
-    # Save temporarily to use with YOLO (YOLO expects a path or np.ndarray)
-    results = model(image)
-    result = results[0]
+        for result in results:
+            if result.boxes is None:
+                continue
 
-    number_plate_list = []
+            boxes = result.boxes.xyxy
+            confs = result.boxes.conf
 
-    for box in result.boxes.xyxy:
-        x1, y1, x2, y2 = map(int, box[:4])
-        x1, x2 = max(0, x1), min(w, x2)
-        y1, y2 = max(0, y1), min(h, y2)
+            for i, box in enumerate(boxes):
+                confidence = float(confs[i]) if confs is not None else 1.0
 
-        plate_crop = image[y1:y2, x1:x2]
-        if plate_crop.size == 0:
-            continue
+                # Ignore low confidence detections
+                if confidence < 0.3:
+                    continue
 
-        plate_rgb = cv2.cvtColor(plate_crop, cv2.COLOR_BGR2RGB)
-        plate_pil = Image.fromarray(plate_rgb)
+                x1, y1, x2, y2 = map(int, box[:4])
+                plate_crop = image[y1:y2, x1:x2]
 
-        # Gemini OCR
-        plate_text = extract_plate_text(plate_pil)
-        if plate_text.strip():
-            number_plate_list.append(plate_text.strip())
+                if plate_crop.size == 0:
+                    continue
 
-    return number_plate_list
+                # Convert to PIL for OCR
+                plate_rgb = cv2.cvtColor(plate_crop, cv2.COLOR_BGR2RGB)
+                plate_pil = Image.fromarray(plate_rgb)
+
+                # OCR via Gemini
+                plate_text = extract_plate_text(plate_pil)
+                print("OCR RAW:", plate_text)
+
+                if plate_text:
+                    clean_text = plate_text.upper().replace(" ", "").replace("\n", "").replace("-", "")
+                    print("OCR CLEAN:", clean_text)
+
+                    if len(clean_text) >= 6:
+                        number_plate_list.append(clean_text)
+
+        if not number_plate_list:
+            return ["❌ No number plate detected"]
+
+        return number_plate_list
+
+    except Exception as e:
+        return [f"❌ Detection Error: {e}"]
